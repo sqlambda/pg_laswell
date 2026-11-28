@@ -1480,7 +1480,15 @@ inline void project(const Intent& in, const Step& step, Observations& projected)
                  {"referenced_by", json::array()}, {"size_estimate", 0}};
       if (in.body.contains("partition_by")) {
         entry["partition_by"] = in.body.value("partition_by", "");
+        // What the catalog would say of it (PG_GET_PARTKEYDEF: "RANGE (at)"),
+        // which is the same text in the same shape. Without it a parent made
+        // earlier in the specification had no key anyone could read: an
+        // attach planned a full scan under AccessExclusiveLock where a CHECK
+        // on the bounds avoids it, and a unique index or constraint was
+        // refused for a partition key that "is an expression".
+        entry["partition_key"] = in.body.value("partition_by", "");
         entry["partitions"] = json::array();
+        entry["partition_parts"] = json::array();
       }
       if (!parent.empty()) entry["is_partition"] = true;
       projected.tables[qualified] = entry;
@@ -1532,7 +1540,15 @@ inline void project(const Intent& in, const Step& step, Observations& projected)
     case IntentKind::kRenameTable: {
       const auto to = in.body.value("schema", "") + "." + in.body.value("to", "");
       projected.tables[to] = projected.tables[qualified];
-      projected.tables.erase(qualified);
+      // The old name is FREE, which is something known, and not unknown, which
+      // is what erasing it said. A table created under it later in the same
+      // specification was planned and then not projected -- the guard above
+      // returns for a name the projection does not hold -- so everything after
+      // it was refused for a table that "does not exist". Reported from the
+      // field: rename the table, create the partitioned parent under its old
+      // name, give it keys and indexes, attach the renamed table -- one unit,
+      // which had to be three specifications.
+      projected.tables[qualified] = json{{"exists", false}};
       return;
     }
     case IntentKind::kRenameColumn: {
@@ -2924,15 +2940,32 @@ inline void plan_partitioned_index(const Intent& in, const json& t, Plan& plan,
                            (where.empty() ? "" : " WHERE " + where);
 
   const auto partitions = t.value("partitions", json::array());
-  if (partitions.empty()) {
-    parent_step.action = Action::kConflict;
-    parent_step.why = qualified + " is partitioned but has no partitions";
-    plan.conflicts.push_back(
-        qualified +
-        " is a partitioned table with no partitions. Create the index once "
-        "there is something to build it on, or attach a partition first.");
-    return;
-  }
+  // No partitions: nothing to build on, and one statement on the parent is a
+  // catalog change that is valid at once -- as the constraint recipes have it.
+  // It was refused ("create the index once there is something to build it
+  // on"), though PostgreSQL accepts it, it costs nothing, and it is what lets
+  // a later ATTACH PARTITION find the partition's own index equal and attach
+  // it without building anything.
+  //
+  // A unique one still has to hold the partition key, checked below; so this
+  // comes after that check.
+  const auto on_empty_parent = [&]() {
+    Step s;
+    s.kind = in.kind_name;
+    s.txn_class = TxnClass::kOptional;
+    s.lock = "ShareLock on " + qualified + ", which has no partitions and holds no data";
+    s.sql.push_back(std::string("CREATE ") + (unique ? "UNIQUE " : "") + "INDEX " +
+                    detail::quote_identifier(name) + " ON " + sql_rel + tail + ";");
+    s.sql.push_back("COMMENT ON INDEX " + detail::quote_identifier(in.schema()) + "." +
+                    detail::quote_identifier(name) + " IS " +
+                    detail::quote_literal(in.body.value("comment", "")) + ";");
+    s.why = qualified + " is partitioned and has no partitions yet, so the index is a "
+            "catalog entry, valid at once; a partition attached later brings its own "
+            "index of the same definition, or has one built for it by the attach";
+    s.detail["index"] = name;
+    s.detail["schema"] = in.schema();
+    out.push_back(std::move(s));
+  };
 
   // A unique index on a partitioned table must include every partition column
   // (measured: "unique constraint on partitioned table must include all
@@ -2965,6 +2998,10 @@ inline void plan_partitioned_index(const Intent& in, const json& t, Plan& plan,
                      " to the index."));
       return;
     }
+  }
+  if (partitions.empty()) {
+    on_empty_parent();
+    return;
   }
   // A partition that is itself partitioned takes no concurrent build either:
   // the recipe would fail there, in the job.
