@@ -50,6 +50,35 @@ A partition's index is now named with its own schema where it is attached,
 not the parent's: a partition in another schema had its index looked for in
 the wrong one.
 
+### Rename, re-create and attach in one specification
+
+Reported from the field: turning a table into the first partition of a
+partitioned table of the same name took three specifications where one was
+meant, with the old name empty between them. One that renamed the table,
+created the partitioned parent under the old name, added its keys and indexes
+and attached the table was refused five times with "does not exist", for the
+parent it creates itself. Three things stood in the way, and each is removed.
+
+A rename erased the old name from what later intents are planned against, and
+a table created under an erased name was planned and then not put back, so
+everything after it saw nothing. The old name is now free, which is something
+known, and a table created under it is there for what follows.
+
+An index on a partitioned table with no partitions was refused: "create the
+index once there is something to build it on". PostgreSQL accepts it, it costs
+nothing, and it is what lets a later `ATTACH PARTITION` find the table's own
+index equal and attach it. It is one `CREATE INDEX`, valid at once.
+
+A partitioned parent created in the same specification had no partition key
+anyone could read. An attach therefore planned a full scan under
+AccessExclusiveLock, where a `CHECK` on the bounds avoids it, and a unique
+index or constraint was refused for a partition key that "is an expression".
+The key it was created with is now what later intents read.
+
+Run against a server: the table is renamed, the parent created and indexed,
+and the table attached, in one job; the parent's index is valid and the
+partition's is the file the table had.
+
 ## 0.1.6 (2026-11-22)
 
 PostgreSQL 19, three things a project that uses it reported in October 2026,

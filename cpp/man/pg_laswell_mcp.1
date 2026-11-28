@@ -2362,6 +2362,27 @@ Re-running the intent then emits
 which is the only legal move from that state.
 On a server older than 14 there is no concurrent form and the plan says the
 exclusive lock is unavoidable.
+.Pp
+Turning a table into the first partition of a partitioned table that takes its
+name is one specification:
+.Cm rename_table ,
+.Cm create_table
+with
+.Va partition_by
+under the old name, the keys and indexes of the new parent, and
+.Cm attach_partition .
+Each intent is planned against what the ones before it leave: the rename leaves
+the old name free, the parent created under it has the partition key it was
+given, so the attach proves the bounds with a
+.Ic CHECK
+first and scans nothing under its lock, and a unique index or constraint is
+checked against that key.
+An index declared on the parent while it has no partitions is one
+.Ic CREATE INDEX ,
+a catalog entry that is valid at once; the attach then finds the table's own
+index of the same definition and attaches it, building nothing.
+A table attached without such an index has one built for it by the attach,
+under its lock, and the plan warns of that.
 .Ss Unique constraints and primary keys
 Both are backed by a unique index, so both are planned through one.
 A plain

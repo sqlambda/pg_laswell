@@ -2801,12 +2801,109 @@ TEST(Planner, AUniqueConstraintOnAPartitionedTableIsARecipeOverItsPartitions) {
   }
 }
 
-TEST(Planner, APartitionedTableWithNoPartitionsIsRefused) {
+// It was refused: "create the index once there is something to build it on".
+// PostgreSQL accepts it, it costs nothing, and it is what lets a later ATTACH
+// find the partition's own index equal. Reported from the field, where it
+// forced a conversion into a third specification.
+TEST(Planner, AnIndexOnAPartitionedTableWithNoPartitionsIsOneStatement) {
   auto obs = observations(1024, 10, 0, "partitioned_table");
   obs.tables["shop.orders"]["partitions"] = json::array();
   const auto plan = pglaswell::plan_migration(
       pglaswell::parse_spec(minimal_spec()), obs, {});
-  EXPECT_FALSE(plan.ok) << plan.render();
+  ASSERT_TRUE(plan.ok) << plan.render();
+  const auto s = steps_of(plan, "create_index");
+  ASSERT_EQ(s.size(), 1u) << plan.render();
+  const auto sql = all_sql(*s[0]);
+  EXPECT_NE(sql.find("CREATE INDEX \"orders_open_by_region_idx\" ON \"shop\".\"orders\" USING btree"),
+            std::string::npos) << sql;
+  EXPECT_EQ(sql.find("ON ONLY"), std::string::npos) << sql;
+  EXPECT_EQ(sql.find("CONCURRENTLY"), std::string::npos) << sql;
+  EXPECT_EQ(sql.find("ATTACH"), std::string::npos) << sql;
+  EXPECT_NE(s[0]->txn_class, pglaswell::TxnClass::kForbidden);
+  // Nothing to attach, so nothing to check afterwards either.
+  EXPECT_EQ(find_step(plan, "verify_index_valid"), nullptr) << plan.render();
+}
+
+namespace {
+// The conversion as one unit: the table as it is becomes the partition of a
+// partitioned table that takes its name.
+json conversion_spec() {
+  return json{
+      {"laswell_spec_version", 1},
+      {"id", "0050-rais-by-year"},
+      {"description", "The table becomes the 2025 partition of one partitioned by year."},
+      {"target", {{"min_server_version", 150000}}},
+      {"intents", json::array(
+          {json{{"kind", "rename_table"}, {"schema", "shop"}, {"table", "rais"},
+                {"to", "rais_2025"}},
+           json{{"kind", "create_table"}, {"schema", "shop"}, {"table", "rais"},
+                {"comment", "Establishments, by year."},
+                {"partition_by", "RANGE (year)"},
+                {"columns", json::array(
+                    {json{{"name", "year"}, {"type", "integer"}, {"nullable", false},
+                          {"comment", "The year."}},
+                     json{{"name", "ibge_code"}, {"type", "text"}, {"nullable", true},
+                          {"comment", "The place."}}})}},
+           json{{"kind", "create_index"}, {"schema", "shop"}, {"table", "rais"},
+                {"name", "rais_ibge_idx"}, {"columns", json::array({"ibge_code"})},
+                {"comment", "By place."}},
+           json{{"kind", "attach_partition"}, {"schema", "shop"}, {"table", "rais"},
+                {"partition", "rais_2025"}, {"from", "2025"}, {"to", "2026"}}})}};
+}
+}  // namespace
+
+// Reported from the field: this was refused five times with "does not exist"
+// -- the parent the specification itself creates -- because the rename erased
+// the old name from what later intents plan against, and a table created under
+// an erased name was not put back. One unit, which had to be three
+// specifications with the old name empty between them.
+TEST(Planner, ATableIsRenamedReCreatedPartitionedAndAttachedInOneSpecification) {
+  auto obs = observations(2LL << 30, 8100000);
+  obs.tables["shop.rais"] = json{
+      {"exists", true}, {"kind", "table"}, {"reltuples", 91700000},
+      {"size_estimate", 6LL << 30}, {"lock_waiters", 0},
+      {"columns", json{{"year", {{"type", "integer"}, {"not_null", true}}},
+                       {"ibge_code", {{"type", "text"}, {"not_null", false}}}}},
+      {"indexes", json::object()}, {"constraints", json::object()},
+      {"dependent_views", json::object()}, {"referenced_by", json::array()}};
+  obs.tables["shop.rais_2025"] = json{{"exists", false}};
+  const auto plan = pglaswell::plan_migration(pglaswell::parse_spec(conversion_spec()), obs, {});
+  ASSERT_TRUE(plan.ok) << plan.render();
+  for (const auto& c : plan.conflicts) ADD_FAILURE() << c;
+
+  // The index on the parent, which has no partitions yet: one statement.
+  EXPECT_EQ(count_sql(plan, "CREATE INDEX \"rais_ibge_idx\" ON \"shop\".\"rais\""), 1)
+      << plan.render();
+  // The attach knows the parent's key, though the parent does not exist yet:
+  // the bounds are proved by a CHECK first, and no full scan is warned of.
+  EXPECT_EQ(count_sql(plan, "ATTACH PARTITION \"shop\".\"rais_2025\""), 1) << plan.render();
+  EXPECT_GE(count_sql(plan, "rais_2025_laswell_bound"), 1)
+      << "the attach did not read the partition key of a parent created above it: "
+      << plan.render();
+  for (const auto& w : plan.warnings) {
+    EXPECT_EQ(w.find("composite or expression partition key"), std::string::npos) << w;
+  }
+}
+
+// The same reading serves a unique key: it was refused for a partition key
+// that "is an expression", which was a key nobody had read.
+TEST(Planner, AUniqueIndexOnAPartitionedTableCreatedAboveReadsItsKey) {
+  json doc = conversion_spec();
+  doc["intents"][2]["unique"] = true;
+  doc["intents"][2]["columns"] = json::array({"year", "ibge_code"});
+  auto obs = observations(2LL << 30, 8100000);
+  obs.tables["shop.rais"] = json{
+      {"exists", true}, {"kind", "table"}, {"reltuples", 10}, {"size_estimate", 8192},
+      {"lock_waiters", 0},
+      {"columns", json{{"year", {{"type", "integer"}, {"not_null", true}}},
+                       {"ibge_code", {{"type", "text"}, {"not_null", false}}}}},
+      {"indexes", json::object()}, {"constraints", json::object()},
+      {"dependent_views", json::object()}, {"referenced_by", json::array()}};
+  obs.tables["shop.rais_2025"] = json{{"exists", false}};
+  const auto plan = pglaswell::plan_migration(pglaswell::parse_spec(doc), obs, {});
+  EXPECT_TRUE(plan.ok) << plan.render();
+  EXPECT_EQ(count_sql(plan, "CREATE UNIQUE INDEX \"rais_ibge_idx\" ON \"shop\".\"rais\""), 1)
+      << plan.render();
 }
 
 TEST(Planner, AddCheckConstraintSplitsIntoNotValidThenValidate) {
@@ -6501,6 +6598,59 @@ TEST_F(ToolTest, TheParentIndexOfAPartitionedBuildIsVerified) {
   EXPECT_TRUE(r.txn().exec("SELECT i.indisvalid FROM pg_index i"
                            " WHERE i.indexrelid = 'shop.ev_region_idx'::regclass")[0][0]
                   .as<bool>());
+}
+
+// The conversion against a real server, in one specification: rename, create
+// the partitioned parent under the old name, index it, attach the table. The
+// table's own index is found equal by the attach and nothing is built.
+TEST_F(ToolTest, ATableBecomesAPartitionOfItsOwnNameInOneSpecification) {
+  make_shop(cfg());
+  const auto one = [&](const std::string& q) {
+    pglaswell::ReadSession r(cfg());
+    return r.txn().exec(q)[0][0].as<std::string>();
+  };
+  {
+    pglaswell::WriteSession w(cfg());
+    w.begin("pg_laswell/test/conversion-fixture");
+    w.txn().exec("DROP TABLE IF EXISTS shop.rais, shop.rais_2025");
+    w.txn().exec("CREATE TABLE shop.rais(year integer NOT NULL, ibge_code text)");
+    w.txn().exec("INSERT INTO shop.rais SELECT 2025, g::text FROM generate_series(1, 5000) g");
+    w.txn().exec("CREATE INDEX rais_ibge_old ON shop.rais (ibge_code)");
+    w.txn().exec("ANALYZE shop.rais");
+    w.commit();
+  }
+  const auto before = one("SELECT pg_relation_filenode('shop.rais_ibge_old'::regclass)::text");
+
+  json doc = conversion_spec();
+  const auto planned = payload(call("planMigration", json{{"spec", signed_doc(doc)}}));
+  ASSERT_TRUE(planned.value("ok", false)) << planned.dump(2);
+  const auto p = payload(call("startMigration",
+                              json{{"spec", signed_doc(doc)}, {"dryRun", false}}));
+  ASSERT_TRUE(p.value("accepted", false)) << p.dump(2);
+  ASSERT_TRUE(wait_for_status(*this, p["jobId"], [](const json& s) {
+    return s.value("state", "") == "succeeded" || s.value("state", "") == "failed";
+  })) << status_of(p["jobId"]).dump(2);
+  ASSERT_EQ(status_of(p["jobId"]).value("state", ""), "succeeded")
+      << status_of(p["jobId"]).dump(2);
+
+  EXPECT_EQ(one("SELECT relkind::text FROM pg_class WHERE oid = 'shop.rais'::regclass"), "p");
+  EXPECT_EQ(one("SELECT count(*) FROM pg_inherits WHERE inhparent = 'shop.rais'::regclass"
+                " AND inhrelid = 'shop.rais_2025'::regclass"), "1");
+  EXPECT_EQ(one("SELECT count(*) FROM shop.rais"), "5000");
+  // The parent's index is valid, and the partition's is the one the table had:
+  // the attach found it equal and built nothing.
+  EXPECT_EQ(one("SELECT indisvalid::text FROM pg_index "
+                "WHERE indexrelid = 'shop.rais_ibge_idx'::regclass"), "true");
+  EXPECT_EQ(one("SELECT count(*) FROM pg_index WHERE indrelid = 'shop.rais_2025'::regclass"), "1");
+  EXPECT_EQ(one("SELECT pg_relation_filenode('shop.rais_ibge_old'::regclass)::text"), before);
+  // The check that proved the bounds is gone again.
+  EXPECT_EQ(one("SELECT count(*) FROM pg_constraint WHERE conrelid = 'shop.rais_2025'::regclass"
+                " AND conname = 'rais_2025_laswell_bound'"), "0");
+
+  pglaswell::WriteSession w(cfg());
+  w.begin("pg_laswell/test/cleanup");
+  w.txn().exec("DROP TABLE shop.rais");
+  w.commit();
 }
 
 // The reported case against a real server: a table with an index becomes a
