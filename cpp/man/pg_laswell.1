@@ -191,6 +191,43 @@ configuration file; see
 .Xr pg_laswell_citus 7 .
 A binary without the module refuses a specification naming one of its kinds,
 and refuses a configuration naming one of its settings.
+.Sh EXIT STATUS
+Chosen so that a pipeline can branch on them without reading the output.
+.Bl -tag -width "130"
+.It 0
+Nothing is pending, or everything was applied; with
+.Fl -dry-run
+or
+.Fl -dry-run=chain ,
+every pending migration planned or rehearsed.
+.It 1
+A plan was refused, a specification was not trusted, or a job failed; with
+.Fl -dry-run=chain ,
+a migration failed when applied on top of the ones before it.
+.It 2
+A repository problem: a specification edited after it was applied, one the
+ledger records that has no file, one that cannot be read, or a broken
+.Va depends_on .
+.It 3
+A configuration problem: no connection, or no repository.
+.It 4
+With
+.Fl -dry-run=chain
+only: nothing failed, and a migration could not be rehearsed to its end.
+A step that cannot run in a transaction \(em a concurrent index build \(em was
+skipped, and a later step failed, which may be for want of what the skipped
+one would have made; or a step did real work the rehearsal declined to finish.
+The line names the step, its statement and the server's answer, and the steps
+skipped before it, so a gap the rehearsal made can be told from a defect in the
+plan.
+A migration that failed outright exits 1 whatever else was incomplete.
+.It 130
+.Dv SIGINT
+or
+.Dv SIGTERM :
+the running migrations were stopped first, each at a batch boundary, and
+recorded as cancelled.
+.El
 .Sh EXAMPLES
 Gate a build on whether anything is pending or has drifted:
 .Bd -literal -offset indent

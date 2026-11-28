@@ -79,6 +79,40 @@ Run against a server: the table is renamed, the parent created and indexed,
 and the table attached, in one job; the parent's index is valid and the
 partition's is the file the table had.
 
+### An incomplete chain rehearsal names its steps and has its own exit code
+
+Reported from the field: a specification of four indexes on a partitioned
+table rehearsed as
+
+    incomplete -- a step failed after one that cannot run in a transaction was
+    skipped, so it may depend on what that step would have made
+
+with exit 1 and no word of which step. The step was the first `ATTACH
+PARTITION`, failing on an index the skipped concurrent build never made: a gap
+the rehearsal had created itself. A script that applies only after a rehearsal
+that passes had to treat it as a failure, or skip the rehearsal; there it was
+applied without one.
+
+The attachment of an index the same plan builds concurrently is now marked as
+a step no rehearsal can run, the chain's included, which runs the steps a
+plain dry run leaves out. It is rehearsed as nothing and listed, so that
+recipe rehearses, says how many steps it could not check, and exits 0. An
+attachment of an index the partition already has needs no build and is
+rehearsed like any other step.
+
+What is still incomplete says what it is. The line is followed by the step
+that failed, its statement, the server's answer, and the steps skipped before
+it, in this specification and in the ones before it on the same connection;
+those were known where the gap was found and thrown away. And it has an exit
+code of its own, 4, where it shared 1 with a failure: with no failure, a
+rehearsal that could not reach its end, or a specification that waited on one,
+exits 4. A failure exits 1 whatever else was incomplete.
+
+`pg_laswell(1)` has an EXIT STATUS section, which it lacked.
+
+A script that tested for exit 1 after `--dry-run=chain` to catch an incomplete
+rehearsal has to test for 4 as well.
+
 ## 0.1.6 (2026-11-22)
 
 PostgreSQL 19, three things a project that uses it reported in October 2026,
