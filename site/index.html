@@ -310,6 +310,18 @@
         known to be worthless.
       </p>
     </div>
+    <div class="feature">
+      <h3>A table becomes a partition and keeps its indexes</h3>
+      <p>
+        Rename the table, create the partitioned parent under its old name,
+        declare its indexes, attach the table: one specification. Reported
+        from the field: the same indexes declared on the parent were each
+        built again beside the ones the table had, one of them over
+        <b>91.7 million rows</b>. An index of the same definition is now
+        renamed and attached, and nothing is built. PostgreSQL has the last
+        word on "the same": it refuses to attach one that is not.
+      </p>
+    </div>
   </div>
 </section>
 
