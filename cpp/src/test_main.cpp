@@ -2185,6 +2185,44 @@ TEST(Planner, APartitionsEqualIndexThatBacksAConstraintIsAttachedAndNeverRenamed
       << plan.render();
 }
 
+// The attachment of an index this plan builds concurrently is a step no
+// rehearsal can run -- the build is outside any transaction -- and is marked
+// so, for the chain as well. One that attaches an index the partition already
+// has needs no build and is rehearsed like any other step.
+TEST(Planner, OnlyTheAttachmentOfAnIndexStillToBeBuiltIsNeverRehearsed) {
+  json doc = minimal_spec();
+  doc["intents"][2]["on_equivalent_index"] = "adopt";
+  const auto obs = partitioned_orders(json{{"orders_by_region_old", equal_partition_index()}},
+                                      json::object());
+  const auto plan = pglaswell::plan_migration(pglaswell::parse_spec(doc), obs, {});
+  ASSERT_TRUE(plan.ok) << plan.render();
+  int attaches = 0, marked = 0;
+  for (const auto& step : plan.steps) {
+    const auto sql = all_sql(step);
+    if (sql.find("ATTACH PARTITION") == std::string::npos) continue;
+    ++attaches;
+    const bool never = step.detail.value("never_rehearsed", false);
+    if (never) ++marked;
+    EXPECT_EQ(never, sql.find("orders_2025_orders_open_by_region_idx") != std::string::npos)
+        << sql;
+  }
+  EXPECT_EQ(attaches, 2) << plan.render();
+  EXPECT_EQ(marked, 1) << plan.render();
+
+  // Handed to a rehearsal -- the chain's included -- the marked step runs
+  // nothing, and is listed as not run.
+  for (const bool run_scans : {false, true}) {
+    const auto inputs = pglaswell::detail::rehearsal_inputs(plan, run_scans);
+    EXPECT_EQ(inputs.not_run.size(), 1u) << "run_scans=" << run_scans;
+    for (std::size_t i = 0; i < inputs.steps.size(); ++i) {
+      for (const auto& q : inputs.steps[i].second) {
+        EXPECT_EQ(q.find("orders_2025_orders_open_by_region_idx\";"), std::string::npos)
+            << "a rehearsal was handed the attachment of an index it cannot build: " << q;
+      }
+    }
+  }
+}
+
 // An attempt that stopped partway is continued, not started over. What the
 // recipe built under its own name is there and valid: not built again -- which
 // before failed outright, on a name in use. What is attached is not attached
@@ -17782,6 +17820,73 @@ TEST_F(DeployTest, AChainExecutesTheOneStatementOfAnUnpacedFill) {
   EXPECT_EQ(r.txn().exec("SELECT count(*) FROM shop.src WHERE day IS NOT NULL")[0][0].as<int>(),
             0)
       << "a rehearsal committed a fill";
+}
+
+// Reported from the field: an index on a partitioned table rehearsed as
+//   incomplete -- a step failed after one that cannot run in a transaction ...
+// with a non-zero exit and no word of which step. The step was the first
+// ATTACH, failing on an index the skipped concurrent build never made: a gap
+// the rehearsal created. Those attachments are now marked as what no rehearsal
+// can run, so the recipe rehearses, lists them, and exits 0.
+TEST_F(DeployTest, AChainRehearsesAPartitionedIndexRecipeAndListsWhatItCannotCheck) {
+  exec("DROP SCHEMA IF EXISTS shop CASCADE");
+  exec("CREATE SCHEMA shop");
+  exec("CREATE TABLE shop.ev(id int NOT NULL, region text) PARTITION BY RANGE (id)");
+  exec("CREATE TABLE shop.ev_1 PARTITION OF shop.ev FOR VALUES FROM (1) TO (1000)");
+  exec("CREATE TABLE shop.ev_2 PARTITION OF shop.ev FOR VALUES FROM (1000) TO (2000)");
+  exec("INSERT INTO shop.ev SELECT g, 'r' FROM generate_series(1, 1999) g");
+  write_spec("0001.json", json{
+      {"laswell_spec_version", 1},
+      {"id", "0001-ev-region-idx"},
+      {"description", "an index on a partitioned table"},
+      {"intents", json::array({json{
+          {"kind", "create_index"}, {"schema", "shop"}, {"table", "ev"},
+          {"name", "ev_region_idx"}, {"columns", json::array({"region"})},
+          {"comment", "By region."}}})}});
+
+  const auto [result, text] = deploy_chain();
+  EXPECT_EQ(result, pglaswell::DeployResult::kOk) << text;
+  EXPECT_NE(text.find("0001-ev-region-idx: rehearsed"), std::string::npos) << text;
+  EXPECT_NE(text.find("not checkable in a transaction"), std::string::npos) << text;
+  EXPECT_NE(text.find("1 rehearsed, 0 failed, 0 incomplete"), std::string::npos) << text;
+}
+
+// What is still incomplete says what it is, and exits with a code of its own:
+// a script that applies only after a rehearsal that passes could not tell
+// "this plan is wrong" from "this could not be tried here" when both were 1.
+TEST_F(DeployTest, AnIncompleteChainRehearsalNamesItsStepAndHasItsOwnExitCode) {
+  exec("DROP SCHEMA IF EXISTS shop CASCADE");
+  exec("CREATE SCHEMA shop");
+  exec("CREATE TABLE shop.t(id bigint primary key, code text)");
+  // A unique index is always built concurrently, so no transaction runs it;
+  // the step after it is refused by the server for a reason of its own, and
+  // the rehearsal cannot tell that from a step that needed the index.
+  write_spec("0001.json", json{
+      {"laswell_spec_version", 1},
+      {"id", "0001-code-unique-and-a-column"},
+      {"description", "a concurrent build, then a step the server refuses"},
+      {"intents", json::array(
+          {json{{"kind", "create_index"}, {"schema", "shop"}, {"table", "t"},
+                {"name", "t_code_uq"}, {"columns", json::array({"code"})},
+                {"unique", true}, {"comment", "One row a code."}},
+           json{{"kind", "add_column"}, {"schema", "shop"}, {"table", "t"},
+                {"column", "note"}, {"type", "text"}, {"nullable", true},
+                {"default", "laswell_no_such_function()"},
+                {"comment", "Free text."}}})}});
+
+  const auto [result, text] = deploy_chain();
+  EXPECT_EQ(result, pglaswell::DeployResult::kIncomplete) << text;
+  EXPECT_EQ(static_cast<int>(pglaswell::DeployResult::kIncomplete), 4);
+  EXPECT_NE(text.find("0001-code-unique-and-a-column: incomplete"), std::string::npos) << text;
+  // The step, its statement, and the server's own answer.
+  EXPECT_NE(text.find(" failed\n"), std::string::npos) << text;
+  EXPECT_NE(text.find("statement: ALTER TABLE"), std::string::npos) << text;
+  EXPECT_NE(text.find("laswell_no_such_function"), std::string::npos) << text;
+  EXPECT_NE(text.find("server:    42883"), std::string::npos) << text;
+  // And what had been skipped by then.
+  EXPECT_NE(text.find("skipped before it, as a transaction cannot run them: step "),
+            std::string::npos) << text;
+  EXPECT_NE(text.find("0 rehearsed, 0 failed, 1 incomplete"), std::string::npos) << text;
 }
 
 // A paced walk commits batch by batch, which no rehearsal can take back, so a

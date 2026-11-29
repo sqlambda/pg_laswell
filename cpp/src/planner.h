@@ -3263,6 +3263,14 @@ inline void plan_partitioned_index(const Intent& in, const json& t, Plan& plan,
       s.detail["adopted"] = part.taken;
     }
     s.detail["partition"] = part.relation;
+    // What it attaches is built by a step above that no transaction can run.
+    // A rehearsal that tried it failed on an index that was never built, and
+    // reported the whole specification as "incomplete": reported from the
+    // field, with a non-zero exit and no word of which step.
+    if (part.build) {
+      never_rehearse(s, "it attaches the index a concurrent build above makes, and a "
+                        "rehearsal cannot make that build");
+    }
     out.push_back(std::move(s));
   }
 

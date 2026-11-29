@@ -715,4 +715,16 @@ inline void do_not_rehearse(Step& step, const std::string& why, bool leaves_gap)
   step.detail["not_rehearsed_leaves_gap"] = leaves_gap;
 }
 
+// A step NO rehearsal can run, the chain included: it needs what a step that
+// cannot run in a transaction would have made. The chain runs a step that is
+// only marked not_rehearsed -- it is for a restored copy, and runs the scans --
+// but it cannot make a concurrent build either, so a step that attaches what
+// that build makes would fail there for a reason the rehearsal created.
+// Rehearsed as nothing, listed as not checkable, and leaving no gap: nothing
+// after it needs it.
+inline void never_rehearse(Step& step, const std::string& why) {
+  do_not_rehearse(step, why, /*leaves_gap=*/false);
+  step.detail["never_rehearsed"] = true;
+}
+
 }  // namespace pglaswell

@@ -57,6 +57,8 @@ void usage(const char* argv0) {
       "  1  a plan was refused, a specification was untrusted, or a job failed\n"
       "  2  a repository problem: drift, an unreadable spec, a broken depends_on\n"
       "  3  a configuration problem: no connection, or no repository\n"
+      "  4  --dry-run=chain: nothing failed, and a specification could not be\n"
+      "     rehearsed to its end; the step and the server's answer are printed\n"
       "130  SIGINT or SIGTERM: the running migrations were stopped first,\n"
       "     each at a batch boundary, and recorded as cancelled\n"
       "\n"

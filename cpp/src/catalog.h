@@ -1165,6 +1165,13 @@ class Catalog {
     // wait a rehearsal allows itself; -1 when every lock was had.
     int lock_unavailable_at = -1;
     bool depends_on_skipped = false;
+    // The step that failed after one was skipped, with its statement and the
+    // server's answer, and the steps of this plan that had been skipped by
+    // then. Known where the gap is found, and thrown away there until now:
+    // "incomplete" was all a reader got, with no way to tell which step or
+    // why short of planning the specification again by hand.
+    Problem gap;
+    std::vector<int> skipped_steps;
     // Steps that were not run and whose definition was accepted on an empty
     // copy of their table. Still unverified: the build itself was not tried.
     std::vector<int> definition_checked;
@@ -1331,6 +1338,7 @@ class Catalog {
     for (std::size_t i = 0; i < steps.size(); ++i) {
       if (txn_forbidden[i]) {
         note_unverified(steps[i].first);
+        out.skipped_steps.push_back(steps[i].first);
         bool checked = false;
         if (i < on_copy.size() && on_copy[i].is_array() && !on_copy[i].empty()) {
           const auto problem = check_on_empty_copies(txn, on_copy[i], checked);
@@ -1428,6 +1436,8 @@ class Catalog {
           if (skipped_any) {
             note_unverified(steps[i].first);
             out.depends_on_skipped = true;
+            out.gap = Problem{steps[i].first, std::string(e.sqlstate()),
+                              server_message(e.what()), stmt};
             return Rehearsal::kGap;
           }
           out.problems.push_back(Problem{steps[i].first, std::string(e.sqlstate()),

@@ -89,6 +89,11 @@ enum class DeployResult {
   kRefused = 1,       // a plan was refused, a spec untrusted, a job failed
   kRepoProblem = 2,   // drift, an unreadable spec, a broken dependency
   kConfigProblem = 3, // no connection, no repository, nothing to work with
+  // --dry-run=chain only: nothing failed, and a specification could not be
+  // rehearsed to its end. Not a refusal -- a script that applies after a clean
+  // rehearsal has to be able to tell "this plan is wrong" from "this plan
+  // could not be tried here", which exit 1 for both made impossible.
+  kIncomplete = 4,
   kInterrupted = 130  // SIGINT or SIGTERM: the running jobs were stopped first
 };
 
@@ -424,6 +429,32 @@ class Deployment {
           broken.insert(id);
           if (outcome == "incomplete") {
             out << "  " << id << ": incomplete -- " << r.value("reason", "") << "\n";
+            // The step, its statement and the server's answer: what a reader
+            // needs to tell a gap the rehearsal made from a defect in the plan.
+            if (r.contains("failedStep")) {
+              const auto& f = r["failedStep"];
+              out << "      step " << f.value("step", -1) << " failed\n"
+                  << "      statement: " << f.value("statement", "") << "\n"
+                  << "      server:    " << f.value("sqlstate", "") << " "
+                  << f.value("message", "") << "\n";
+              std::string skipped;
+              for (const auto& sk : r.value("skippedBefore", json::array())) {
+                if (!skipped.empty()) skipped += ", ";
+                const auto of = sk.value("spec", "");
+                skipped += (of == id ? std::string() : of + " ") + "step " +
+                           std::to_string(sk.value("step", -1));
+              }
+              if (!skipped.empty()) {
+                out << "      skipped before it, as a transaction cannot run them: "
+                    << skipped << "\n";
+              }
+            }
+            if (r.contains("timedOutAtStep")) {
+              out << "      stopped at step " << r.value("timedOutAtStep", -1) << "\n";
+            }
+            if (r.contains("lockUnavailableAtStep")) {
+              out << "      stopped at step " << r.value("lockUnavailableAtStep", -1) << "\n";
+            }
             ++incomplete;
             continue;
           }
@@ -447,8 +478,11 @@ class Deployment {
     out << "chain: " << rehearsed << " rehearsed, " << failed << " failed, "
         << incomplete << " incomplete, " << blocked
         << " not rehearsed because of those -- nothing was committed\n";
-    return (failed + incomplete + blocked) == 0 ? DeployResult::kOk
-                                                : DeployResult::kRefused;
+    // A failure is a refusal whatever else happened. With none, what could
+    // not be rehearsed to its end -- and what waited on it -- is "incomplete",
+    // with a code of its own.
+    if (failed != 0) return DeployResult::kRefused;
+    return (incomplete + blocked) == 0 ? DeployResult::kOk : DeployResult::kIncomplete;
   }
 
   DeployResult run_group(std::ostream& out, const std::vector<std::string>& ids,

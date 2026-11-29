@@ -490,7 +490,8 @@ inline RehearsalInputs rehearsal_inputs(const Plan& plan, bool run_scans = false
     // gap later steps may trip on, it is treated exactly as a step that cannot
     // run in a transaction is. Where it leaves none, it is rehearsed as
     // nothing at all, and listed as not rehearsed.
-    if (!run_scans && step.detail.contains("not_rehearsed")) {
+    if ((!run_scans || step.detail.value("never_rehearsed", false)) &&
+        step.detail.contains("not_rehearsed")) {
       const bool gap = step.detail.value("not_rehearsed_leaves_gap", false);
       r.steps.emplace_back(step.ordinal, std::vector<std::string>{});
       r.forbidden.push_back(gap);
@@ -700,10 +701,10 @@ inline json plan_migration_tool(ToolContext& ctx, const json& args) {
     }
     if (dry.depends_on_skipped) {
       d["note"] =
-          "verification stopped at a step that depends on one which cannot run "
-          "inside a transaction block -- a partitioned index recipe attaches "
-          "the child indexes its concurrent builds would have made, and a dry "
-          "run cannot make them. Those steps are unverified rather than wrong.";
+          "verification stopped at a step that failed after one which cannot run "
+          "inside a transaction block was skipped -- a concurrent index build, "
+          "which a dry run cannot make. The step may need what that one would "
+          "have made, so it and those after it are unverified rather than wrong.";
     }
     if (dry.timed_out_at >= 0) {
       d["timedOutAtStep"] = dry.timed_out_at;
@@ -875,7 +876,17 @@ class ChainRehearsal {
       // A row statement the chain did not execute -- a paced walk -- was
       // planned and no more: listed, so that "rehearsed" is not read as
       // covering its rows.
-      if (result == Catalog::Rehearsal::kOk) detail::note_planned_only(inputs, dry);
+      if (result == Catalog::Rehearsal::kOk) {
+        detail::note_planned_only(inputs, dry);
+        // Steps no rehearsal can run (planner_base.h, never_rehearse).
+        detail::note_not_run(inputs, dry);
+      }
+      // What this specification skipped stays skipped for the ones after it on
+      // the same connection, and a failure there is reported with it.
+      const auto skipped_before = link.skipped;
+      for (const int ordinal : dry.skipped_steps) {
+        link.skipped.push_back(json{{"spec", spec.id}, {"step", ordinal}});
+      }
       // A check in ANOTHER database is not made in a chain: what it would look
       // for there may be something an earlier specification of this very chain
       // creates, inside a transaction of its own that is not committed. Listed
@@ -927,6 +938,26 @@ class ChainRehearsal {
                   : "a step failed after one that cannot run in a transaction "
                     "was skipped, so it may depend on what that step would have "
                     "made";
+          // Which step, what it ran, what the server said, and what had been
+          // skipped by then -- in this specification and in the ones before it.
+          if (result == Catalog::Rehearsal::kGap) {
+            r["failedStep"] = json{{"step", dry.gap.step},
+                                   {"sqlstate", dry.gap.sqlstate},
+                                   {"message", dry.gap.message},
+                                   {"statement", dry.gap.statement}};
+            json skipped = skipped_before;
+            for (const int ordinal : dry.skipped_steps) {
+              skipped.push_back(json{{"spec", spec.id}, {"step", ordinal}});
+            }
+            r["skippedBefore"] = skipped;
+          } else {
+            if (dry.timed_out_at >= 0) r["timedOutAtStep"] = dry.timed_out_at;
+            if (dry.lock_unavailable_at >= 0) {
+              r["lockUnavailableAtStep"] = dry.lock_unavailable_at;
+              r["reason"] = "a step's exclusive lock was not available within the "
+                            "short wait a rehearsal allows itself";
+            }
+          }
         }
       }
       out["rehearsal"] = r;
@@ -960,6 +991,7 @@ class ChainRehearsal {
     std::unique_ptr<WriteSession> session;
     int server_version = 0;
     bool skipped_any = false;  // across every specification on this connection
+    json skipped = json::array();  // which: {spec, step}, in the order skipped
   };
 
   Link& link_for(const ConnConfig& cfg) {
