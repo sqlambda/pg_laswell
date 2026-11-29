@@ -1,4 +1,4 @@
-.Dd November 22, 2026
+.Dd November 29, 2026
 .Dt PG_LASWELL_MCP 1
 .Os
 .Sh NAME
@@ -488,6 +488,32 @@ Each specification's result lists the steps that were run for their rows
 and those that were planned only
 .Pq Va plannedNotExecuted ,
 and its line counts both.
+.Pp
+A specification the chain could not rehearse to its end has the outcome
+.Dq incomplete ,
+which is neither a pass nor a failure.
+It happens where a step that cannot run in a transaction, a concurrent index
+build, was skipped and a later step failed, which may be for want of what the
+skipped one would have made.
+The result then names the step that failed, with its statement and the server's
+answer
+.Pq Va failedStep ,
+and every step skipped before it, in this specification and in the ones before
+it on the same connection
+.Pq Va skippedBefore ,
+so a gap the rehearsal made can be told from a defect in the plan.
+Where a step did real work the rehearsal declined to finish, or could not have
+its lock in the short wait a rehearsal allows, the result names that step
+instead
+.Po Va timedOutAtStep ,
+.Va lockUnavailableAtStep
+.Pc .
+.Xr pg_laswell 1
+exits 4 for an incomplete rehearsal with no failure, and 1 for a failure.
+One step is never rehearsed, even here: the attachment of a partition's index
+that the same plan builds concurrently, since the index is not there to attach.
+It is listed as not rehearsed and leaves no gap, so an index on a partitioned
+table rehearses and says how many steps it could not check.
 .Pp
 It holds every lock every specification takes until that final rollback, so it
 is for an empty database or a restored copy.
@@ -2684,7 +2710,7 @@ names the set a binary was built with, and says nothing when it was built with
 none:
 .Bd -literal -offset indent
 $ pg_laswell_mcp --version
-0.1.6
+0.1.7
 modules: citus,pg_cron,pgvector,timescaledb
 .Ed
 .Pp

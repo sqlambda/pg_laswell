@@ -1,9 +1,10 @@
 # Changes
 
-## 0.1.7
+## 0.1.7 (2026-11-29)
 
-What a project that uses it reported in October 2026 and 0.1.6 did not carry.
-No ledger schema change.
+The three things a project that uses it reported in October 2026 that 0.1.6 did
+not carry; with them, everything in that report is built. One exit code
+changes: an incomplete chain rehearsal exits 4, not 1. No ledger schema change.
 
 ### `create_index` on a partitioned table takes an equal index a partition has, and resumes
 
